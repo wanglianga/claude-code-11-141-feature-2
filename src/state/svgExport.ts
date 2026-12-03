@@ -2,15 +2,26 @@
  * 独立 SVG 导出：输入为当前文档与“已确认且绑定当前版本”的求解路径。
  * 导出前由 store 保证所有关系都有合法确认路径；本模块再次逐条复核，
  * 绝不把待重算/无解/旧版本路径写入 SVG，也不画任何穿框兜底线。
+ * 关系标签同样只导出“已确认排版”的完整文字与矩形，并重新核验矩形合法性。
  */
-import { ProjectDoc } from '../types';
+import { LABEL_FONT_STACKS, ProjectDoc } from '../types';
 import { verifyRouteLegality } from '../geometry/grid';
 import { fitNodeTitle, titleHaloWidth } from '../geometry/textFit';
 import { RouteSolution } from '../geometry/solver-types';
+import { LabelRect, verifyLabelPlacements } from '../geometry/labelLayout';
 
 export interface ExportPathEntry {
   relationId: string;
   path: RouteSolution;
+}
+
+/** 已确认的标签排版条目（文字、矩形、所属段） */
+export interface ExportLabelEntry {
+  relationId: string;
+  text: string;
+  fontSize: number;
+  rect: LabelRect;
+  segIndex: number;
 }
 
 export class ExportBlockedError extends Error {}
@@ -26,6 +37,11 @@ function escapeXml(s: string): string {
 
 function pointsAttr(points: ReadonlyArray<{ x: number; y: number }>): string {
   return points.map((p) => `${p.x},${p.y}`).join(' ');
+}
+
+/** 标签矩形的可重读表示（供导出后校验矩形） */
+export function rectAttr(rect: LabelRect): string {
+  return `${rect.x},${rect.y},${rect.w},${rect.h}`;
 }
 
 /** 计算折线沿程中点（用于关系编号标签） */
@@ -53,8 +69,14 @@ function midpointAlong(points: ReadonlyArray<{ x: number; y: number }>): { x: nu
 /**
  * 构建完整 SVG 字符串。scale 为导出像素相对模型单位的倍率（保证文字/箭头可读）。
  * 若任一路径未通过合法性复核，抛出 ExportBlockedError。
+ * labels 为已确认排版条目；导出前再次核验其矩形合法性。
  */
-export function buildSvgDocument(doc: ProjectDoc, entries: readonly ExportPathEntry[], scale = 4): string {
+export function buildSvgDocument(
+  doc: ProjectDoc,
+  entries: readonly ExportPathEntry[],
+  labels: readonly ExportLabelEntry[] = [],
+  scale = 4,
+): string {
   const entryByRel = new Map(entries.map((e) => [e.relationId, e.path]));
 
   // 再次复核：文档中的每条关系都必须有与当前端口/节点一致的合法完整路径
@@ -78,12 +100,33 @@ export function buildSvgDocument(doc: ProjectDoc, entries: readonly ExportPathEn
     }
   }
 
+  // 标签复核：矩形必须合法（画布/节点/线段/互相重叠）；文字与文档中的标签模型一致
+  if (labels.length > 0) {
+    const paths = new Map(entries.map((e) => [e.relationId, e.path.points]));
+    const check = verifyLabelPlacements({
+      W: doc.width,
+      H: doc.height,
+      nodes: doc.nodes,
+      paths,
+      placements: labels.map((l) => ({ relationId: l.relationId, segIndex: l.segIndex, rect: l.rect })),
+    });
+    if (!check.ok) {
+      throw new ExportBlockedError(`标签未通过合法性复核：${check.reasons.join('；')}`);
+    }
+    for (const l of labels) {
+      const model = doc.labels.find((m) => m.relationId === l.relationId);
+      if (!model || model.text !== l.text) {
+        throw new ExportBlockedError(`关系 ${l.relationId} 的导出文字与当前标签模型不一致，不能导出`);
+      }
+    }
+  }
+
   const W = doc.width;
   const H = doc.height;
   const out: string[] = [];
   out.push(
     `<?xml version="1.0" encoding="UTF-8"?>`,
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${W * scale}" height="${H * scale}" viewBox="0 0 ${W} ${H}" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${W * scale}" height="${H * scale}" viewBox="0 0 ${W} ${H}" font-family="${escapeXml(LABEL_FONT_STACKS[doc.labelFont])}">`,
     `<title>${escapeXml(doc.name)}</title>`,
     `<defs>`,
     `<marker id="flow-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="2.6" markerHeight="2.6" orient="auto" markerUnits="userSpaceOnUse">`,
@@ -113,6 +156,18 @@ export function buildSvgDocument(doc: ProjectDoc, entries: readonly ExportPathEn
     out.push(
       `<text x="${mid.x}" y="${mid.y - 0.9}" font-size="1.7" fill="#1e40af" text-anchor="middle" ` +
         `stroke="#ffffff" stroke-width="0.55" paint-order="stroke">${escapeXml(rel.id)}</text>`,
+    );
+  }
+
+  // 关系文字标签：只画已确认排版的矩形与完整文字（水平排列）
+  for (const l of labels) {
+    out.push(
+      `<g data-relation="${escapeXml(l.relationId)}" data-label-rect="${rectAttr(l.rect)}">`,
+      `<rect x="${l.rect.x}" y="${l.rect.y}" width="${l.rect.w}" height="${l.rect.h}" rx="0.45" ry="0.45" ` +
+        `fill="#ffffff" fill-opacity="0.94" stroke="#1d4ed8" stroke-width="0.22"/>`,
+      `<text x="${l.rect.x + l.rect.w / 2}" y="${l.rect.y + l.rect.h / 2}" font-size="${l.fontSize}" ` +
+        `fill="#1e40af" text-anchor="middle" dominant-baseline="central">${escapeXml(l.text)}</text>`,
+      `</g>`,
     );
   }
 

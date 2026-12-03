@@ -2,6 +2,7 @@ import { DIRS } from '../types';
 import { ProjectStore } from '../state/store';
 import { useStore } from '../state/useStore';
 import { NumberCommit, TextCommit } from './fields';
+import { LabelEditor } from './LabelPanel';
 
 const EDGE_BUTTONS: Array<{ edge: 'E' | 'S' | 'W' | 'N'; label: string; dirIndex: 0 | 1 | 2 | 3 }> = [
   { edge: 'E', label: '右边 →', dirIndex: 0 },
@@ -212,6 +213,8 @@ function RelationInspector({ store, relationId }: { store: ProjectStore; relatio
       <button className="btn danger block" onClick={() => store.deleteSelection()}>
         删除关系 {rel.id}
       </button>
+
+      <LabelEditor store={store} relationId={rel.id} />
     </div>
   );
 }

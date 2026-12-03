@@ -12,6 +12,7 @@ import { DIRS, FlowPort, Pt } from '../types';
 import { distanceToPolyline, validatePort } from '../geometry/grid';
 import { polylineMidpoint } from '../geometry/labels';
 import { fitNodeTitle, titleHaloWidth } from '../geometry/textFit';
+import { LabelCandidate } from '../geometry/labelLayout';
 import { ProjectStore } from '../state/store';
 import { useStore } from '../state/useStore';
 
@@ -54,6 +55,7 @@ export default function Canvas({ store }: CanvasProps) {
   const [hoverRel, setHoverRel] = useState<string | null>(null);
   const [draggingNode, setDraggingNode] = useState<string | null>(null);
   const [blockedMove, setBlockedMove] = useState(false);
+  const [showCandidates, setShowCandidates] = useState(false);
   const dragActiveRef = useRef(false);
 
   // 容器尺寸观察
@@ -273,6 +275,72 @@ export default function Canvas({ store }: CanvasProps) {
     setHoverRel((prev) => (prev === next ? prev : next));
   };
 
+  /** 标签点击 = 选中其关系（不触发画布平移/折线轮选） */
+  const onLabelPointerDown = (e: React.PointerEvent, relationId: string): void => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    store.selectLabel(relationId);
+  };
+
+  const renderLabelLayer = (): React.ReactNode => {
+    const lrt = store.labelRuntime;
+    const labelResult = lrt?.result;
+    const unresolvedIds = new Set(labelResult?.unresolved.map((u) => u.relationId) ?? []);
+    // 有文字但当前没有已确认矩形（未解决/字体未就绪）的标签：在自身关系的中点给出明确“未解决”提示
+    const unresolvedChips = doc.relations
+      .map((rel) => {
+        const label = store.doc.labels.find((l) => l.relationId === rel.id);
+        const path = store.runtimes[rel.id]?.phase === 'confirmed' ? store.runtimes[rel.id]?.path : undefined;
+        if (!label || !label.text.trim() || !path) return null;
+        const placed = labelResult?.placements.some((p) => p.relationId === rel.id);
+        if (placed) return null;
+        const reason =
+          labelResult?.unresolved.find((u) => u.relationId === rel.id)?.reason ??
+          (lrt?.phase === 'solving' || lrt?.stale ? '标签排版中/待重算' : '未解决');
+        const mid = polylineMidpoint(path.points);
+        return <Chip key={`unresolved-${rel.id}`} at={mid} text={`未解决标签 ${rel.id}`} tone="red" title={`${rel.id}：${reason}`} />;
+      })
+      .filter(Boolean);
+    return (
+      <>
+        {renderRelationLabels(store, hoverRel, onLabelPointerDown)}
+        {unresolvedChips}
+        {doc.relations.map((rel) => {
+          const rt = store.runtimes[rel.id];
+          if (rt?.phase !== 'blocked') return null;
+          const s = doc.ports.find((p) => p.id === rel.sourcePortId);
+          const t = doc.ports.find((p) => p.id === rel.targetPortId);
+          if (!s || !t) return null;
+          const mid = { x: (s.x + t.x) / 2, y: (s.y + t.y) / 2 };
+          return <Chip key={`chip-${rel.id}`} at={mid} text={`阻断 ${rel.id}`} tone="red" title={rt.reason ?? '无解'} />;
+        })}
+        {doc.relations.map((rel) => {
+          const rt = store.runtimes[rel.id];
+          const path = rt?.phase === 'confirmed' ? rt.path : undefined;
+          if (!path) return null;
+          const stale = !!rt?.stale;
+          const selected = store.selection?.kind === 'relation' && store.selection.id === rel.id;
+          const hovered = hoverRel === rel.id;
+          if (!selected && !hovered) {
+            if (!stale) return null;
+            const placed = store.labelRuntime?.result?.placements
+              .find((p) => p.relationId === rel.id);
+            // 若标签已有落位或已给出“未解决标签”徽标，就不在同一关系上重复叠加“待重算”
+            if (placed || (unresolvedIds.size > 0 && unresolvedIds.has(rel.id))) return null;
+            const mid = polylineMidpoint(path.points);
+            return <Chip key={`chip-${rel.id}`} at={mid} text="待重算" tone="amber" title="文档已变化，路径与标签正在重新计算" />;
+          }
+          const mid = polylineMidpoint(path.points);
+          if (stale) {
+            return <Chip key={`chip-${rel.id}`} at={mid} text="待重算" tone="amber" title="文档已变化，路径正在重新求解" />;
+          }
+          return <Chip key={`chip-${rel.id}`} at={mid} text={`${rel.id} · 代价${path.cost} · 长${path.length} · 转${path.turns}`} tone="orange" title={`关系 ${rel.id}`} />;
+        })}
+      </>
+    );
+  };
+
   const zoomButton = (factor: number) => {
     const el = wrapRef.current;
     if (!el) return;
@@ -473,32 +541,19 @@ export default function Canvas({ store }: CanvasProps) {
             );
           })}
 
-          {/* 标签/徽标覆盖层（最上层，保证可见） */}
-          <g className="label-layer" pointerEvents="none">
-            {doc.relations.map((rel) => {
-              const rt = store.runtimes[rel.id];
-              const selected = store.selection?.kind === 'relation' && store.selection.id === rel.id;
-              const hovered = hoverRel === rel.id;
-              if (rt?.phase === 'blocked') {
-                const s = doc.ports.find((p) => p.id === rel.sourcePortId);
-                const t = doc.ports.find((p) => p.id === rel.targetPortId);
-                if (!s || !t) return null;
-                const mid = { x: (s.x + t.x) / 2, y: (s.y + t.y) / 2 };
-                return <Chip key={`chip-${rel.id}`} at={mid} text={`阻断 ${rel.id}`} tone="red" title={rt.reason ?? '无解'} />;
-              }
-              const path = rt?.phase === 'confirmed' ? rt.path : undefined;
-              if (!path) return null;
-              const stale = !!rt.stale;
-              if (!selected && !hovered && !stale) return null;
-              const mid = polylineMidpoint(path.points);
-              const text = stale
-                ? '待重算'
-                : selected
-                  ? `${rel.id} · 代价${path.cost} · 长${path.length} · 转${path.turns}`
-                  : rel.id;
-              return <Chip key={`chip-${rel.id}`} at={mid} text={text} tone={stale ? 'amber' : selected ? 'orange' : 'blue'} title={stale ? '文档已变化，路径正在重新求解' : `关系 ${rel.id}`} />;
-            })}
-          </g>
+          {/* 候选预览层（默认只显示选中关系的候选；可在标签面板切换显示全部） */}
+          {(showCandidates || (store.selection?.kind === 'relation' && store.labelRuntime?.result)) && (
+            <g className="candidate-layer">
+              {renderCandidatePreviews(store, showCandidates, null, (relationId, cand) => {
+                store.selectLabel(relationId);
+                const ok = store.lockLabelTo(relationId, cand.segIndex, cand.side);
+                if (!ok) store.setNotice(`候选（段 ${cand.segIndex} / ${cand.side === 0 ? '上·左' : '下·右'}）锁定失败`, 'error');
+              })}
+            </g>
+          )}
+
+          {/* 标签/徽标覆盖层（最上层，保证可见；标签可点击选中其关系） */}
+          <g className="label-layer">{renderLabelLayer()}</g>
         </g>
       </svg>
 
@@ -506,8 +561,18 @@ export default function Canvas({ store }: CanvasProps) {
       <div className="canvas-hint">
         <span><b>拖框</b> 移动节点（连线自动绕障）</span>
         <span><b>拖端口</b> 到另一端口建立有向关系</span>
-        <span><b>点折线</b> 按容差选中，同点多线再点轮选</span>
+        <span><b>点折线/标签</b> 选中其关系</span>
         <span><b>滚轮</b> 缩放 · <b>拖空白</b> 平移 · <b>双击</b> 适应</span>
+        <span className="hint-toggle">
+          <label>
+            <input
+              type="checkbox"
+              checked={showCandidates}
+              onChange={(e) => setShowCandidates(e.target.checked)}
+            />{' '}
+            显示全部标签候选（点击虚线框 = 锁定该候选）
+          </label>
+        </span>
       </div>
 
       {/* 版本状态横幅 */}
@@ -547,6 +612,123 @@ export default function Canvas({ store }: CanvasProps) {
       </div>
     </div>
   );
+}
+
+/** 渲染已确认标签矩形与完整文字；点击可选中其关系。未解决标签不画（由面板列出） */
+function renderRelationLabels(
+  store: ProjectStore,
+  hoverRel: string | null,
+  onDown: (e: React.PointerEvent, relationId: string) => void,
+): React.ReactNode[] {
+  const rt = store.labelRuntime;
+  const result = rt?.result;
+  if (!result) return [];
+  const nodes: React.ReactNode[] = [];
+  const stale = !!rt?.stale;
+  for (const placement of result.placements) {
+    const label = store.doc.labels.find((l) => l.relationId === placement.relationId);
+    if (!label || !label.text.trim()) continue;
+    const cand = placement.candidate;
+    const selected = store.selection?.kind === 'relation' && store.selection.id === placement.relationId;
+    const hovered = hoverRel === placement.relationId;
+    const color = selected ? '#ea580c' : stale ? '#d97706' : '#1d4ed8';
+    const fill = selected ? '#fff7ed' : '#ffffff';
+    nodes.push(
+      <g
+        key={`label-${placement.relationId}`}
+        className="relation-label"
+        data-relation={placement.relationId}
+        data-label-rect={`${cand.rect.x},${cand.rect.y},${cand.rect.w},${cand.rect.h}`}
+        style={{ cursor: 'pointer', opacity: stale ? 0.7 : 1 }}
+        onPointerDown={(e) => onDown(e, placement.relationId)}
+      >
+        <title>{`${placement.relationId}：${label.text}（${placement.locked ? '已锁定' : '自动'}，评分 ${cand.cost}）`}</title>
+        <rect
+          x={cand.rect.x}
+          y={cand.rect.y}
+          width={cand.rect.w}
+          height={cand.rect.h}
+          rx={0.45}
+          ry={0.45}
+          fill={fill}
+          fillOpacity={0.94}
+          stroke={color}
+          strokeWidth={selected ? 0.5 : 0.22}
+        />
+        <text
+          x={cand.rect.x + cand.rect.w / 2}
+          y={cand.rect.y + cand.rect.h / 2}
+          fontSize={label.fontSize}
+          fill={color}
+          textAnchor="middle"
+          dominantBaseline="central"
+          style={{ userSelect: 'none' }}
+        >
+          {label.text}
+        </text>
+        {hovered && (
+          <rect
+            x={cand.rect.x - 0.18}
+            y={cand.rect.y - 0.18}
+            width={cand.rect.w + 0.36}
+            height={cand.rect.h + 0.36}
+            rx={0.55}
+            fill="none"
+            stroke="#16a34a"
+            strokeWidth={0.3}
+          />
+        )}
+      </g>,
+    );
+  }
+  // 选中的关系若在排版面板中正显示候选预览，这里不重复绘制
+  return nodes;
+}
+
+/** 候选预览：仅当用户打开“显示候选”或选中关系时显示该关系的全部合法候选 */
+export function renderCandidatePreviews(
+  store: ProjectStore,
+  showAll: boolean,
+  hoverSeg: { relationId: string; segIndex: number; side: 0 | 1 } | null,
+  onPick: (relationId: string, cand: LabelCandidate) => void,
+): React.ReactNode[] {
+  const rt = store.labelRuntime;
+  const result = rt?.result;
+  if (!result) return [];
+  const selectedRel = store.selection?.kind === 'relation' ? store.selection.id : null;
+  const nodes: React.ReactNode[] = [];
+  for (const [relationId, set] of Object.entries(result.candidateSets)) {
+    if (!showAll && relationId !== selectedRel) continue;
+    for (const cand of set.candidates) {
+      const placed = result.placements.find((p) => p.relationId === relationId)?.candidate;
+      const isCurrent = placed && placed.segIndex === cand.segIndex && placed.side === cand.side;
+      const isHover =
+        hoverSeg && hoverSeg.relationId === relationId && cand.segIndex === hoverSeg.segIndex && cand.side === hoverSeg.side;
+      if (isCurrent && !isHover) continue;
+      nodes.push(
+        <g key={`cand-${cand.id}`} style={{ cursor: 'pointer' }} onPointerDown={(e) => {
+          e.stopPropagation();
+          e.preventDefault();
+          onPick(relationId, cand);
+        }}>
+          <title>{`候选：关系 ${relationId} 段 ${cand.segIndex} / ${cand.side === 0 ? '上·左' : '下·右'}，评分 ${cand.cost}`}</title>
+          <rect
+            x={cand.rect.x}
+            y={cand.rect.y}
+            width={cand.rect.w}
+            height={cand.rect.h}
+            rx={0.4}
+            fill={isHover ? '#fef3c7' : '#e0f2fe'}
+            fillOpacity={0.45}
+            stroke={isHover ? '#b45309' : '#0284c7'}
+            strokeWidth={0.2}
+            strokeDasharray="0.9 0.6"
+          />
+        </g>,
+      );
+    }
+  }
+  return nodes;
 }
 
 function Chip({ at, text, tone, title }: { at: Pt; text: string; tone: 'red' | 'amber' | 'orange' | 'blue'; title?: string }) {

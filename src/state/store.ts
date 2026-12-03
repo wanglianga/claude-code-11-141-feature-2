@@ -12,21 +12,32 @@ import {
   Dir,
   FlowNode,
   FlowPort,
+  LabelFontFamily,
   ProjectDoc,
+  Pt,
+  RelationLabel,
   Selection,
   ViewState,
+  createDefaultLabel,
 } from '../types';
 import {
   cloneDoc,
+  createLabelScenarioDoc,
   createSeedDoc,
   docGeometryKey,
   findFreeNodeRect,
   findPortPosition,
   IdGen,
+  labelModelKey,
   parseDoc,
 } from './docUtils';
 import { RouteSolution, SolveWorkMetrics } from '../geometry/solver-types';
 import { BenchmarkReport, runBenchmark } from '../geometry/benchmark';
+import {
+  LabelCandidateGeometry,
+  LabelLayoutResult,
+  pathSignature,
+} from '../geometry/labelLayout';
 import { idbSaveDoc, idbLoadDoc } from './persistence';
 import {
   buildSvgDocument,
@@ -47,6 +58,26 @@ export interface PathRuntime {
   path?: RouteSolution;
   reason?: string;
   metrics?: SolveWorkMetrics;
+}
+
+/** 标签排版运行时：由 LabelEngine 按“路径版本 + 标签模型版本 + 字体版本”写回 */
+export interface LabelRuntime {
+  /** 正在排版 / 已有完整的确认排版 / 有未解决标签（不完整） */
+  phase: 'solving' | 'confirmed' | 'partial';
+  /** 确认排版绑定的输入版本（模型 + 几何 + 字体 + 路径） */
+  settledKey: string | null;
+  currentKey: string;
+  /** 结果是否落后于当前输入版本（路径/模型/字体变化） */
+  stale: boolean;
+  /** 上一版确认排版仍保留用于显示 */
+  result?: LabelLayoutResult;
+  /** 字体快照版本（晚就绪的旧尺寸不得覆盖新文字） */
+  fontVersion?: string;
+  reason?: string;
+}
+
+export interface LabelSelection {
+  relationId: string;
 }
 
 export interface Notice {
@@ -72,6 +103,12 @@ export class ProjectStore {
   selection: Selection | null = null;
   view: ViewState = { zoom: 1, tx: 24, ty: 16 };
   runtimes: Record<string, PathRuntime> = {};
+  /** 标签排版运行时（由 LabelEngine 写回；不持久化） */
+  labelRuntime: LabelRuntime | null = null;
+  /** 点击标签选中的关系（标签点击 = 选中其关系） */
+  labelSelection: LabelSelection | null = null;
+  /** 候选几何缓存：改锁点/优先级时复用，路径/文字/字体/尺寸变化才重建 */
+  labelGeometryCache: LabelCandidateGeometry | null = null;
 
   past: ProjectDoc[] = [];
   future: ProjectDoc[] = [];
@@ -129,12 +166,14 @@ export class ProjectStore {
   }
 
   private replaceDoc(doc: ProjectDoc): void {
-    this.doc = doc;
-    this.idGen = new IdGen(doc);
+    this.doc = normalizeLabels(doc);
+    this.idGen = new IdGen(this.doc);
     this.past = [];
     this.future = [];
     this.selection = null;
     this.runtimes = {};
+    this.labelRuntime = null;
+    this.labelSelection = null;
     this.dragSession = null;
     this.revision += 1;
   }
@@ -164,14 +203,24 @@ export class ProjectStore {
       nodes: [],
       ports: [],
       relations: [],
+      labels: [],
+      labelFont: 'sans',
     };
+    this.labelGeometryCache = null;
     this.replaceDoc(doc);
     this.setNotice('已新建空白工程', 'info');
   }
 
   loadSeed(): void {
+    this.labelGeometryCache = null;
     this.replaceDoc(createSeedDoc());
     this.setNotice('已载入“双框三挡板”示例工程', 'success');
+  }
+
+  loadLabelScenario(): void {
+    this.labelGeometryCache = null;
+    this.replaceDoc(createLabelScenarioDoc());
+    this.setNotice('已载入标签排版演示工程（分叉竞争 / 长中文 / 共享路径 / 相交关系）', 'success');
   }
 
   // ---------- 通知 ----------
@@ -229,6 +278,18 @@ export class ProjectStore {
       const rt = this.runtimes[id];
       rt.currentKey = key;
       rt.stale = rt.settledKey !== key;
+    }
+    // 文档修订使当前标签排版结果过期；旧结果可暂时保留显示但标 stale
+    if (this.labelRuntime) {
+      this.labelRuntime.currentKey = labelModelKey(this.doc);
+      this.labelRuntime.stale = true;
+    }
+    this.pruneLabelSelections();
+  }
+
+  private pruneLabelSelections(): void {
+    if (this.labelSelection && !this.doc.relations.some((r) => r.id === this.labelSelection!.relationId)) {
+      this.labelSelection = null;
     }
   }
 
@@ -364,6 +425,10 @@ export class ProjectStore {
         reanchorPort(p, n); // 尺寸变化后保证端口仍在声明边内部
       }
     });
+    // 节点几何变化：相关关系的锚点随端口平移、锁点失效
+    const dx = next.x - node.x;
+    const dy = next.y - node.y;
+    this.afterNodeGeometryChange(id, dx, dy);
     return true;
   }
 
@@ -434,6 +499,8 @@ export class ProjectStore {
         }
       }
     });
+    // 拖动改变路线与候选：锚点随端口一起平移，锁定候选统一失效（旧候选编号不得沿用）
+    this.afterNodeGeometryChange(id, dx, dy);
     if (this.dragSession?.kind === 'node' && this.dragSession.id === id) this.dragSession.moved = true;
     return true;
   }
@@ -452,6 +519,8 @@ export class ProjectStore {
       p.x = x;
       p.y = y;
     });
+    // 端点几何变化 → 相关关系的标签锚点跟随端口、锁点失效
+    this.afterPortGeometryChange(id);
     if (this.dragSession?.kind === 'port' && this.dragSession.id === id) this.dragSession.moved = true;
     return true;
   }
@@ -484,6 +553,7 @@ export class ProjectStore {
       p.x = target.x;
       p.y = target.y;
     });
+    this.afterPortGeometryChange(id);
     return true;
   }
 
@@ -494,6 +564,54 @@ export class ProjectStore {
     this.commit((d) => {
       d.name = trimmed;
     });
+  }
+
+  /**
+   * 节点被移动/改尺寸后：相关关系的参考锚点随端口整体平移，
+   * 且所有关系上的锁定候选一律失效（路径即将变化，旧候选编号不得沿用）。
+   */
+  private afterNodeGeometryChange(nodeId: string, dx: number, dy: number): void {
+    const affectedPorts = new Set(this.doc.ports.filter((p) => p.nodeId === nodeId).map((p) => p.id));
+    const affectedRels = this.doc.relations.filter(
+      (r) => affectedPorts.has(r.sourcePortId) || affectedPorts.has(r.targetPortId),
+    );
+    for (const rel of affectedRels) {
+      const label = this.doc.labels.find((l) => l.relationId === rel.id);
+      if (!label) continue;
+      if (dx !== 0 || dy !== 0) {
+        label.anchor = { x: Math.round(label.anchor.x + dx), y: Math.round(label.anchor.y + dy) };
+      }
+      // 路径签名即路径点坐标；节点一动路径几乎必变，直接清锁最稳妥
+      label.lock = null;
+    }
+    this.labelGeometryCache = null;
+    this.markLabelDirty();
+  }
+
+  /** 端口沿边移动后：两端关系的锚点重算为端口中点、锁点失效 */
+  private afterPortGeometryChange(portId: string): void {
+    const source = this.doc.ports.find((p) => p.id === portId);
+    if (!source) return;
+    const rels = this.doc.relations.filter(
+      (r) => r.sourcePortId === portId || r.targetPortId === portId,
+    );
+    for (const rel of rels) {
+      const label = this.doc.labels.find((l) => l.relationId === rel.id);
+      if (!label) continue;
+      const s = this.doc.ports.find((p) => p.id === rel.sourcePortId);
+      const t = this.doc.ports.find((p) => p.id === rel.targetPortId);
+      if (s && t) label.anchor = { x: Math.round((s.x + t.x) / 2), y: Math.round((s.y + t.y) / 2) };
+      label.lock = null;
+    }
+    this.labelGeometryCache = null;
+    this.markLabelDirty();
+  }
+
+  /** 通知（通过 revision 变化再触发引擎）：这里只标脏，真正重排由 LabelEngine 调度 */
+  private markLabelDirty(): void {
+    if (!this.labelRuntime) return;
+    this.labelRuntime.stale = true;
+    if (this.labelRuntime.phase !== 'solving') this.labelRuntime.phase = 'solving';
   }
 
   // ---------- 关系 ----------
@@ -520,9 +638,13 @@ export class ProjectStore {
     }
     const id = this.idGen.nextRelationId();
     const rel = { id, sourcePortId, targetPortId };
+    // 新建关系同时创建默认标签模型（空文字 = 暂不显示；可在属性页填文字）
+    const label = createDefaultLabel(id, { x: source.x, y: source.y }, { x: target.x, y: target.y });
     this.commit((d) => {
       d.relations.push(rel);
+      d.labels.push(label);
     });
+    this.labelGeometryCache = null;
     this.selection = { kind: 'relation', id };
     this.emit();
     this.setNotice(`已建立有向关系 ${id}，求解器正在计算避让路径`, 'success');
@@ -536,26 +658,213 @@ export class ProjectStore {
     this.commit((d) => {
       if (sel.kind === 'relation') {
         d.relations = d.relations.filter((r) => r.id !== sel.id);
+        d.labels = d.labels.filter((l) => l.relationId !== sel.id);
         return;
       }
       if (sel.kind === 'port') {
+        const portIds = new Set([sel.id]);
         d.ports = d.ports.filter((p) => p.id !== sel.id);
+        const removedRel = d.relations.filter(
+          (r) => r.sourcePortId === sel.id || r.targetPortId === sel.id,
+        );
+        removedRel.forEach((r) => portIds.add(r.id));
         d.relations = d.relations.filter(
           (r) => r.sourcePortId !== sel.id && r.targetPortId !== sel.id,
         );
+        d.labels = d.labels.filter((l) => !removedRel.some((r) => r.id === l.relationId));
         return;
       }
-      // node：删除节点 → 其全部端口 → 引用这些端口的全部关系
+      // node：删除节点 → 其全部端口 → 引用这些端口的全部关系（连同标签模型）
       const portIds = new Set(d.ports.filter((p) => p.nodeId === sel.id).map((p) => p.id));
       d.nodes = d.nodes.filter((n) => n.id !== sel.id);
       d.ports = d.ports.filter((p) => p.nodeId !== sel.id);
+      const removed = d.relations.filter(
+        (r) => portIds.has(r.sourcePortId) || portIds.has(r.targetPortId),
+      );
       d.relations = d.relations.filter(
         (r) => !portIds.has(r.sourcePortId) && !portIds.has(r.targetPortId),
       );
+      d.labels = d.labels.filter((l) => !removed.some((r) => r.id === l.relationId));
     });
+    this.labelGeometryCache = null;
+    this.labelSelection = null;
     this.selection = null;
     this.emit();
     this.setNotice('已删除（关联端口与关系同笔删除，Ctrl+Z 可整体撤销）', 'info');
+  }
+
+  // ---------- 关系标签模型 ----------
+
+  /** 找到某关系的标签模型（缺失时按默认补一个，不写入文档） */
+  labelOf(relationId: string): RelationLabel {
+    const existing = this.doc.labels.find((l) => l.relationId === relationId);
+    if (existing) return existing;
+    const rel = this.doc.relations.find((r) => r.id === relationId);
+    const source = rel ? this.doc.ports.find((p) => p.id === rel.sourcePortId) : undefined;
+    const target = rel ? this.doc.ports.find((p) => p.id === rel.targetPortId) : undefined;
+    return createDefaultLabel(
+      relationId,
+      { x: source?.x ?? 0, y: source?.y ?? 0 },
+      { x: target?.x ?? 0, y: target?.y ?? 0 },
+    );
+  }
+
+  /** 提交一条关系的标签模型（一个撤销步）；锁点身份由调用方给出 */
+  commitLabel(relationId: string, patch: Partial<Omit<RelationLabel, 'relationId'>>): boolean {
+    const rel = this.doc.relations.find((r) => r.id === relationId);
+    if (!rel) return false;
+    const current = this.labelOf(relationId);
+    const next: RelationLabel = { ...current, ...patch, relationId };
+    if (typeof next.text !== 'string') return false;
+    if (!Number.isFinite(next.fontSize) || next.fontSize <= 0) {
+      this.setNotice('字号必须为正数', 'error');
+      return false;
+    }
+    if (!Number.isFinite(next.padding) || next.padding < 0 || !Number.isFinite(next.gap) || next.gap < 0) {
+      this.setNotice('留白与间隙必须为非负数', 'error');
+      return false;
+    }
+    if (!Number.isInteger(next.priority) || next.priority < 1) {
+      this.setNotice('优先级必须为正整数', 'error');
+      return false;
+    }
+    next.anchor = { x: Math.round(next.anchor.x), y: Math.round(next.anchor.y) };
+    const unchanged =
+      next.text === current.text &&
+      next.fontSize === current.fontSize &&
+      next.padding === current.padding &&
+      next.gap === current.gap &&
+      next.priority === current.priority &&
+      next.anchor.x === current.anchor.x &&
+      next.anchor.y === current.anchor.y &&
+      JSON.stringify(next.lock) === JSON.stringify(current.lock);
+    if (unchanged) return true;
+    this.commit((d) => {
+      const idx = d.labels.findIndex((l) => l.relationId === relationId);
+      if (idx >= 0) d.labels[idx] = next;
+      else d.labels.push(next);
+    });
+    this.labelGeometryCache = null;
+    return true;
+  }
+
+  /** 锁定某条关系的离散候选（段序号 + 侧 + 当前路径签名） */
+  lockLabelTo(relationId: string, segIndex: number, side: 0 | 1): boolean {
+    const rt = this.runtimes[relationId];
+    const path = rt?.phase === 'confirmed' ? rt.path : undefined;
+    if (!path) {
+      this.setNotice(`关系 ${relationId} 尚无当前版本确认路径，暂不能锁定标签候选`, 'error');
+      return false;
+    }
+    const pathSig = pathSignature(path.points);
+    const lock = { segIndex, side, pathSig };
+    if (!this.commitLabel(relationId, { lock })) return false;
+    this.labelGeometryCache = null;
+    this.setNotice(`已锁定关系 ${relationId} 的标签候选（段 ${segIndex} / ${side === 0 ? '上·左' : '下·右'}）`, 'success');
+    return true;
+  }
+
+  /** 释放某条关系的锁点（恢复自动排版） */
+  unlockLabel(relationId: string): void {
+    const current = this.doc.labels.find((l) => l.relationId === relationId);
+    if (!current?.lock) return;
+    this.commitLabel(relationId, { lock: null });
+    this.setNotice(`已释放关系 ${relationId} 的标签锁点，恢复自动排版`, 'info');
+  }
+
+  /** 切换标签全局字体族：字体变化会重新测量、重新生成候选并重新核验 */
+  setLabelFont(font: LabelFontFamily): void {
+    if (font === this.doc.labelFont) return;
+    this.commit((d) => {
+      d.labelFont = font;
+    });
+    this.labelGeometryCache = null;
+    this.setNotice(`标签字体已切换为「${font}」，将重新测量并重新核验全部候选`, 'info');
+  }
+
+  /** 点击标签选中其关系（不改变视图与模型） */
+  selectLabel(relationId: string): void {
+    this.labelSelection = { relationId };
+    this.selection = { kind: 'relation', id: relationId };
+    this.emit();
+  }
+
+  /** 为不稳定的内部辅助（引擎）读取当前标签模型版本 */
+  get labelModelKey(): string {
+    return labelModelKey(this.doc);
+  }
+
+  /** 引擎在路径确认后调用的“当前标签排版输入”：确认路径 + 签名 */
+  confirmedLabelInputs(): {
+    paths: Map<string, Pt[]>;
+    pathSigs: Map<string, string>;
+    ready: Map<string, boolean>;
+  } {
+    const paths = new Map<string, Pt[]>();
+    const pathSigs = new Map<string, string>();
+    const ready = new Map<string, boolean>();
+    const key = docGeometryKey(this.doc);
+    for (const rel of this.doc.relations) {
+      const rt = this.runtimes[rel.id];
+      const ok = rt?.phase === 'confirmed' && !!rt.path && rt.settledKey === key && !rt.stale;
+      ready.set(rel.id, ok);
+      if (ok && rt?.path) {
+        paths.set(rel.id, rt.path.points);
+        pathSigs.set(rel.id, pathSignature(rt.path.points));
+      }
+    }
+    return { paths, pathSigs, ready };
+  }
+
+  /** 引擎提交标签排版结果（epoch/版本守卫由引擎负责） */
+  commitLabelLayout(inputKey: string, pathKey: string, result: LabelLayoutResult, fontVersion: string): void {
+    if (docGeometryKey(this.doc) !== pathKey) return;
+    this.labelRuntime = {
+      phase: result.kind === 'layout' ? 'confirmed' : 'partial',
+      settledKey: inputKey,
+      currentKey: inputKey,
+      stale: false,
+      result,
+      fontVersion,
+      reason: result.kind === 'layout' ? undefined : '存在未解决标签，见排版面板',
+    };
+    this.labelGeometryCache = result.geometry;
+    this.pruneLabelSelections();
+    this.emit();
+  }
+
+  /** 让引擎识别到标签排版输入已变化（字体晚就绪/换字体/改模型/路径变化） */
+  markLabelRuntimeSolving(currentKey: string): void {
+    if (!this.labelRuntime) {
+      this.labelRuntime = {
+        phase: 'solving',
+        settledKey: null,
+        currentKey,
+        stale: true,
+      };
+    } else {
+      this.labelRuntime.currentKey = currentKey;
+      this.labelRuntime.stale = this.labelRuntime.settledKey !== currentKey;
+      if (this.labelRuntime.stale) this.labelRuntime.phase = 'solving';
+    }
+    this.emit();
+  }
+
+  /** 供界面显示的标签排版摘要 */
+  labelSummary(): { total: number; withText: number; placed: number; unresolved: number; stale: boolean; optimal: boolean } {
+    const withText = this.doc.labels.filter((l) => l.text.trim().length > 0).length;
+    const rt = this.labelRuntime;
+    const result = rt?.result;
+    const placed = result?.placements.length ?? 0;
+    const unresolved = result?.unresolved.length ?? 0;
+    return {
+      total: this.doc.relations.length,
+      withText,
+      placed,
+      unresolved,
+      stale: !!rt && (rt.stale || rt.phase === 'solving'),
+      optimal: !!result?.optimalProven,
+    };
   }
 
   // ---------- 工程参数 ----------
@@ -607,7 +916,7 @@ export class ProjectStore {
     }
   }
 
-  /** 导出当前版本全部已确认路径的 SVG；存在待重算/无解/旧版本时拒绝 */
+  /** 导出当前版本全部已确认路径与已确认标签的 SVG；存在待重算/无解/旧版本时拒绝 */
   exportSvg(): boolean {
     const key = docGeometryKey(this.doc);
     const entries: Array<{ relationId: string; path: RouteSolution }> = [];
@@ -627,10 +936,48 @@ export class ProjectStore {
       );
       return false;
     }
+
+    // 有文字的标签必须有当前版本的已确认排版；缺标签/待重排/未解决一律拦截
+    const labeled = this.doc.labels.filter((l) => l.text.trim().length > 0);
+    const lrt = this.labelRuntime;
+    const labelProblem: string[] = [];
+    let labelEntries: Array<{ relationId: string; text: string; fontSize: number; rect: { x: number; y: number; w: number; h: number }; segIndex: number }> = [];
+    if (labeled.length > 0) {
+      if (!lrt || lrt.phase === 'solving' || lrt.stale || !lrt.result) {
+        labelProblem.push('标签仍在排版或结果已过期（待重算）');
+      } else {
+        const result = lrt.result;
+        const unresolvedIds = new Set(result.unresolved.map((u) => u.relationId));
+        for (const l of labeled) {
+          const placement = result.placements.find((p) => p.relationId === l.relationId);
+          if (!placement) {
+            labelProblem.push(`关系 ${l.relationId} 的标签未解决${unresolvedIds.has(l.relationId) ? '（存在候选冲突/预算中断）' : ''}`);
+            continue;
+          }
+          labelEntries.push({
+            relationId: l.relationId,
+            text: l.text,
+            fontSize: l.fontSize,
+            rect: placement.candidate.rect,
+            segIndex: placement.candidate.segIndex,
+          });
+        }
+        // 只导出“每条带文字标签都落位”的完整排版，绝不导出漏标签的图
+        if (labelProblem.length > 0) labelEntries = [];
+      }
+    }
+    if (labelProblem.length > 0) {
+      this.setNotice(`SVG 导出被拦截：${labelProblem.join('；')}。请先完成标签排版或调整参数`, 'error');
+      return false;
+    }
+
     try {
-      const svg = buildSvgDocument(this.doc, entries);
+      const svg = buildSvgDocument(this.doc, entries, labelEntries);
       downloadSvg(`${safeFileName(this.doc.name)}.svg`, svg);
-      this.setNotice(`已导出 SVG（${entries.length} 条当前版本确认路径，含箭头）`, 'success');
+      this.setNotice(
+        `已导出 SVG（${entries.length} 条当前版本确认路径、${labelEntries.length} 条已确认标签，含箭头）`,
+        'success',
+      );
       return true;
     } catch (err) {
       const msg = err instanceof ExportBlockedError ? err.message : err instanceof Error ? err.message : String(err);
@@ -655,6 +1002,35 @@ export class ProjectStore {
 }
 
 type FlowRelationLike = ProjectDoc['relations'][number];
+
+/**
+ * 规整载入/切换后的文档：为缺省标签的关系补默认模型、去除悬空标签、
+ * 保证每条关系恰有一条标签模型（空文字表示不显示）。
+ */
+function normalizeLabels(doc: ProjectDoc): ProjectDoc {
+  const relIds = new Set(doc.relations.map((r) => r.id));
+  const portById = new Map(doc.ports.map((p) => [p.id, p]));
+  const labels: RelationLabel[] = [];
+  const seen = new Set<string>();
+  for (const l of doc.labels ?? []) {
+    if (!relIds.has(l.relationId) || seen.has(l.relationId)) continue;
+    seen.add(l.relationId);
+    labels.push(l);
+  }
+  for (const rel of doc.relations) {
+    if (seen.has(rel.id)) continue;
+    const source = portById.get(rel.sourcePortId);
+    const target = portById.get(rel.targetPortId);
+    labels.push(
+      createDefaultLabel(
+        rel.id,
+        { x: source?.x ?? 0, y: source?.y ?? 0 },
+        { x: target?.x ?? 0, y: target?.y ?? 0 },
+      ),
+    );
+  }
+  return { ...doc, labels };
+}
 
 function clamp(v: number, lo: number, hi: number): number {
   if (lo > hi) return lo;

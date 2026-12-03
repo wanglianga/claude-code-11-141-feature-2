@@ -5,6 +5,8 @@ export default function StatusBar({ store }: { store: ProjectStore }) {
   useStore(store);
   const { doc, view, cursorModel } = store;
   const summary = store.pathSummary();
+  const labels = store.labelSummary();
+  const lrt = store.labelRuntime;
   return (
     <footer className="statusbar">
       <span className="stat">
@@ -23,6 +25,27 @@ export default function StatusBar({ store }: { store: ProjectStore }) {
             {summary.stale > 0 && <span className="dot warn">{summary.stale} 待重算</span>}
             {summary.blocked > 0 && <span className="dot err">{summary.blocked} 阻断</span>}
           </>
+        )}
+      </span>
+      <span className="stat label-summary">
+        {labels.withText === 0 ? (
+          <span className="muted">无文字标签</span>
+        ) : labels.stale ? (
+          <span className="muted">标签重排中…</span>
+        ) : lrt?.result ? (
+          <>
+            <span className={labels.unresolved > 0 ? 'dot err' : 'dot ok'}>
+              标签 {labels.placed}/{labels.withText}
+            </span>
+            {labels.unresolved > 0 && <span className="dot err">{labels.unresolved} 未解决</span>}
+            {lrt.result.score !== null && (
+              <span className="muted" title={lrt.result.optimalProven ? '搜索穷尽，可证明为离散候选最优' : '预算内最好可行稿，未证明最优'}>
+                评分 <b>{lrt.result.score}</b>{lrt.result.optimalProven ? '·最优' : '·未证明'}
+              </span>
+            )}
+          </>
+        ) : (
+          <span className="muted">标签排版待命</span>
         )}
       </span>
       <span className="spacer" />

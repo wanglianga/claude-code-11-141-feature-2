@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import 'fake-indexeddb/auto';
 import { ProjectStore } from './store';
 import { PathEngine } from './pathEngine';
 
@@ -178,5 +179,117 @@ describe('PathEngine 版本绑定与拖动更新', () => {
     const summary = store.pathSummary();
     expect(summary.confirmed).toBe(1);
     expect(summary.stale).toBe(0);
+  });
+});
+
+describe('关系标签：锁点、撤销与换工程不沿用过期候选', () => {
+  it('锁定候选后可撤销回“未锁定”，再重做恢复锁定；标签几何缓存随之重建', async () => {
+    const store = new ProjectStore();
+    await store.init(async () => null);
+    const engine = new PathEngine(store);
+    engine.start();
+    await vi.waitFor(
+      () => expect(store.runtimes['r1']?.phase).toBe('confirmed'),
+      { timeout: 5000, interval: 20 },
+    );
+    const path = store.runtimes['r1']!.path!;
+    const sig = path.points.map((p) => `${p.x},${p.y}`).join(';');
+    expect(store.lockLabelTo('r1', 3, 0)).toBe(true);
+    expect(store.labelOf('r1').lock).toEqual({ segIndex: 3, side: 0, pathSig: sig });
+
+    store.undo();
+    expect(store.labelOf('r1').lock).toBeNull();
+
+    store.redo();
+    expect(store.labelOf('r1').lock).toEqual({ segIndex: 3, side: 0, pathSig: sig });
+    engine.dispose();
+  });
+
+  it('释放锁点后恢复自动排版；标签文字/优先级修改进入撤销历史', async () => {
+    const store = new ProjectStore();
+    await store.init(async () => null);
+    const engine = new PathEngine(store);
+    engine.start();
+    await vi.waitFor(
+      () => expect(store.runtimes['r1']?.phase).toBe('confirmed'),
+      { timeout: 5000, interval: 20 },
+    );
+    store.lockLabelTo('r1', 1, 1);
+    store.unlockLabel('r1');
+    expect(store.labelOf('r1').lock).toBeNull();
+
+    store.commitLabel('r1', { text: '退回' });
+    expect(store.labelOf('r1').text).toBe('退回');
+    store.undo();
+    expect(store.labelOf('r1').text).toBe('通过');
+
+    store.commitLabel('r1', { priority: 9 });
+    expect(store.labelOf('r1').priority).toBe(9);
+    store.undo();
+    expect(store.labelOf('r1').priority).toBe(2);
+    engine.dispose();
+  });
+
+  it('换工程后旧关系的标签与锁全部清空，不沿用旧候选编号', async () => {
+    const store = new ProjectStore();
+    await store.init(async () => null);
+    const engine = new PathEngine(store);
+    engine.start();
+    await vi.waitFor(
+      () => expect(store.runtimes['r1']?.phase).toBe('confirmed'),
+      { timeout: 5000, interval: 20 },
+    );
+    store.lockLabelTo('r1', 0, 0);
+    const oldLock = store.labelOf('r1').lock;
+
+    store.newDocument();
+    expect(store.doc.relations).toHaveLength(0);
+    expect(store.doc.labels).toHaveLength(0);
+    expect(store.labelRuntime).toBeNull();
+    expect(store.labelGeometryCache).toBeNull();
+    expect(oldLock).not.toBeNull();
+
+    // 载入演示工程后，任何锁都应是不存在的
+    store.loadLabelScenario();
+    expect(store.doc.labels).toHaveLength(4);
+    expect(store.doc.labels.every((l) => l.lock === null)).toBe(true);
+    engine.dispose();
+  });
+
+  it('删除关系同时删除其标签模型；撤销整体恢复', () => {
+    const store = new ProjectStore();
+    expect(store.doc.labels).toHaveLength(1);
+    store.select({ kind: 'relation', id: 'r1' });
+    store.deleteSelection();
+    expect(store.doc.relations).toHaveLength(0);
+    expect(store.doc.labels).toHaveLength(0);
+    store.undo();
+    expect(store.doc.relations).toHaveLength(1);
+    expect(store.doc.labels).toHaveLength(1);
+    expect(store.doc.labels[0].text).toBe('通过');
+  });
+
+  it('非法标签参数被拒绝且不改动文档', () => {
+    const store = new ProjectStore();
+    expect(store.commitLabel('r1', { fontSize: 0 })).toBe(false);
+    expect(store.commitLabel('r1', { priority: 0 })).toBe(false);
+    expect(store.commitLabel('r1', { gap: -1 })).toBe(false);
+    expect(store.labelOf('r1').fontSize).toBe(1.8);
+    expect(store.past.length).toBe(0);
+  });
+
+  it('保存恢复后从端口重新求路、重新生成标签候选（不持久化试摆放结果）', async () => {
+    const { idbSaveDoc, idbLoadDoc } = await import('./persistence');
+    const store = new ProjectStore();
+    await store.init(async () => null);
+    store.commitLabel('r1', { text: '审批通过' });
+    const saved = await idbSaveDoc(store.doc);
+    expect(saved).toBeGreaterThan(0);
+    const reloaded = await idbLoadDoc();
+    const { parseDoc } = await import('./docUtils');
+    const parsed = parseDoc(reloaded)!;
+    expect(parsed.labels[0].text).toBe('审批通过');
+    expect(JSON.stringify(parsed)).not.toContain('placements');
+    expect(JSON.stringify(parsed)).not.toContain('candidate');
   });
 });

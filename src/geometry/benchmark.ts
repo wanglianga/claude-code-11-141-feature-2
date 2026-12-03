@@ -44,6 +44,8 @@ function makeDoc(W: number, H: number, baffle2: FlowNode, penalty: number): Proj
     })),
     ports: [{ ...SCENARIO.portA }, { ...SCENARIO.portB }],
     relations: [{ id: SCENARIO.relationId, sourcePortId: 'port-a', targetPortId: 'port-b' }],
+    labels: [],
+    labelFont: 'sans',
   };
 }
 

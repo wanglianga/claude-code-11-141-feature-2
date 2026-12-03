@@ -6,6 +6,7 @@ import 'fake-indexeddb/auto';
 import App from './App';
 import { ProjectStore } from './state/store';
 import { docGeometryKey } from './state/docUtils';
+import { createFixedMeasurementSource } from './geometry/labelMetrics';
 
 /**
  * jsdom 全链路冒烟：真实 React 挂载 App → IndexedDB 初始化种子 → PathEngine
@@ -45,11 +46,13 @@ describe('App 浏览器挂载冒烟（jsdom）', () => {
     HTMLAnchorElement.prototype.click = vi.fn() as unknown as () => void;
 
     const store = new ProjectStore();
+    // jsdom 无真实字体度量：注入确定性测量源（仍走测量→取整→加留白流程）
+    const measurement = createFixedMeasurementSource();
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
     await act(async () => {
-      root!.render(<App store={store} />);
+      root!.render(<App store={store} measurement={measurement} />);
     });
 
     expect(container.textContent).toContain('流程图编排台');
@@ -88,6 +91,18 @@ describe('App 浏览器挂载冒烟（jsdom）', () => {
       { timeout: 8000, interval: 50 },
     );
 
+    // 标签排版已确认 → 画布出现“通过”标签矩形
+    await vi.waitFor(
+      () => {
+        const label = container!.querySelector('.relation-label');
+        expect(label).not.toBeNull();
+        expect(label!.textContent).toContain('通过');
+      },
+      { timeout: 8000, interval: 50 },
+    );
+    expect(store.labelRuntime?.result?.kind).toBe('layout');
+    expect(store.labelRuntime?.result?.optimalProven).toBe(true);
+
     // 导出 SVG：当前版本已全部确认 → 构建并触发下载
     const exportBtn = [...container.querySelectorAll('button')].find((b) =>
       b.textContent?.includes('导出 SVG'),
@@ -103,5 +118,6 @@ describe('App 浏览器挂载冒烟（jsdom）', () => {
     );
     expect(container.textContent).toContain('已导出 SVG');
     expect(container.textContent).toContain('1 条当前版本确认路径');
+    expect(container.textContent).toContain('1 条已确认标签');
   }, 25000);
 });

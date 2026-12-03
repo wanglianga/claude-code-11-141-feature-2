@@ -5,12 +5,14 @@ import Inspector from './Inspector';
 import RelationList from './RelationList';
 import BenchmarkPanel from './BenchmarkPanel';
 import HelpPanel from './HelpPanel';
+import LabelPanel from './LabelPanel';
 
-type Tab = 'inspect' | 'relations' | 'bench' | 'help';
+type Tab = 'inspect' | 'relations' | 'labels' | 'bench' | 'help';
 
 const TABS: Array<{ id: Tab; label: string }> = [
   { id: 'inspect', label: '属性' },
   { id: 'relations', label: '关系清单' },
+  { id: 'labels', label: '标签排版' },
   { id: 'bench', label: '算法基准' },
   { id: 'help', label: '帮助/验证' },
 ];
@@ -27,6 +29,7 @@ export default function RightPanel({ store }: { store: ProjectStore }) {
   }, [selectionKind]);
 
   const relationCount = store.doc.relations.length;
+  const labelSummary = store.labelSummary();
 
   return (
     <aside className="panel panel-right">
@@ -41,12 +44,18 @@ export default function RightPanel({ store }: { store: ProjectStore }) {
           >
             {t.label}
             {t.id === 'relations' && relationCount > 0 && <span className="tab-count">{relationCount}</span>}
+            {t.id === 'labels' && (labelSummary.unresolved > 0 || labelSummary.stale) && (
+              <span className={`tab-count ${labelSummary.unresolved > 0 ? 'err' : ''}`}>
+                {labelSummary.unresolved > 0 ? `!${labelSummary.unresolved}` : '↻'}
+              </span>
+            )}
           </button>
         ))}
       </nav>
       <div className="tab-content">
         {tab === 'inspect' && <Inspector store={store} />}
         {tab === 'relations' && <RelationList store={store} />}
+        {tab === 'labels' && <LabelPanel store={store} />}
         {tab === 'bench' && <BenchmarkPanel store={store} />}
         {tab === 'help' && <HelpPanel />}
       </div>

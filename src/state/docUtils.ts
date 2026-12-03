@@ -1,7 +1,7 @@
 /**
  * 工程文档工具：几何指纹（求解输入版本）、稳定编号生成、示例工程、载入校验、端口落点。
  */
-import { Dir, FlowNode, FlowPort, ProjectDoc } from '../types';
+import { Dir, FlowNode, FlowPort, ProjectDoc, RelationLabel, createDefaultLabel } from '../types';
 import { SCENARIO } from '../geometry/benchmark';
 
 /**
@@ -19,6 +19,27 @@ export function docGeometryKey(doc: Pick<ProjectDoc, 'width' | 'height' | 'turnP
     r: doc.relations.map((r) => [r.id, r.sourcePortId, r.targetPortId]),
   };
   return JSON.stringify(snap);
+}
+
+/**
+ * 标签模型版本指纹：只含标签模型（文字/字号/留白/间隙/优先级/锚点/锁点/字体族）
+ * 与关系 id 的对应，不含路径几何 —— 与路径版本共同决定标签排版输入版本。
+ */
+export function labelModelKey(doc: Pick<ProjectDoc, 'labels' | 'labelFont'>): string {
+  return JSON.stringify({
+    font: doc.labelFont,
+    l: doc.labels.map((l) => [
+      l.relationId,
+      l.text,
+      l.fontSize,
+      l.padding,
+      l.gap,
+      l.priority,
+      l.anchor.x,
+      l.anchor.y,
+      l.lock ? [l.lock.segIndex, l.lock.side, l.lock.pathSig] : null,
+    ]),
+  });
 }
 
 /** 稳定编号生成器：编号在工程内单调递增；从已载入文档恢复序号，避免与既有 id 冲突 */
@@ -78,6 +99,56 @@ export function createSeedDoc(): ProjectDoc {
       { id: 'p2', nodeId: 'n2', x: SCENARIO.portB.x, y: SCENARIO.portB.y, dir: SCENARIO.portB.dir as Dir },
     ],
     relations: [{ id: 'r1', sourcePortId: 'p1', targetPortId: 'p2' }],
+    labels: [
+      {
+        ...createDefaultLabel('r1', { x: SCENARIO.portA.x, y: SCENARIO.portA.y }, { x: SCENARIO.portB.x, y: SCENARIO.portB.y }, '通过'),
+        priority: 2,
+      },
+    ],
+    labelFont: 'sans',
+  };
+}
+
+/**
+ * 标签排版演示工程：覆盖题目点名的布局压力场景 —
+ * - 两条从同一源端口分叉、竞争中间同一块空白的线（r1 / r2）；
+ * - 一条较长的中文标签（r3「审批通过 · 已归档」）；
+ * - 两条共享同一段路径前缀的关系（r2 / r4 从 p2 出发）；
+ * - 两条相交关系（r1 横向穿过 r4 的纵向段）。
+ * 用户可在界面上先自动放，再锁一侧、改宽文字与换字体逐项核对矩形/碰撞。
+ */
+export function createLabelScenarioDoc(): ProjectDoc {
+  return {
+    name: '标签排版演示（分叉竞争 / 长中文 / 共享路径 / 相交关系）',
+    width: 96,
+    height: 60,
+    turnPenalty: 3,
+    nodes: [
+      { id: 'n1', title: '提交', x: 8, y: 18, w: 14, h: 10 },
+      { id: 'n2', title: '审批', x: 42, y: 18, w: 14, h: 10 },
+      { id: 'n3', title: '归档', x: 76, y: 6, w: 14, h: 10 },
+      { id: 'n4', title: '通知', x: 76, y: 40, w: 14, h: 10 },
+    ],
+    ports: [
+      { id: 'p1', nodeId: 'n1', x: 22, y: 23, dir: 0 }, // 右
+      { id: 'p2', nodeId: 'n2', x: 56, y: 21, dir: 0 }, // 右
+      { id: 'p3', nodeId: 'n2', x: 56, y: 25, dir: 0 }, // 右（与 p2 并列，制造分叉/共享前缀）
+      { id: 'p4', nodeId: 'n3', x: 76, y: 11, dir: 2 }, // 左
+      { id: 'p5', nodeId: 'n4', x: 76, y: 45, dir: 2 }, // 左
+    ],
+    relations: [
+      { id: 'r1', sourcePortId: 'p1', targetPortId: 'p2' }, // 提交 → 审批
+      { id: 'r2', sourcePortId: 'p1', targetPortId: 'p3' }, // 提交 → 审批（与 r1 同源分叉，竞争同一空白）
+      { id: 'r3', sourcePortId: 'p2', targetPortId: 'p4' }, // 审批 → 归档（长中文标签）
+      { id: 'r4', sourcePortId: 'p3', targetPortId: 'p5' }, // 审批 → 通知（共享前缀，纵向线与 r1 相交）
+    ],
+    labels: [
+      { ...createDefaultLabel('r1', { x: 22, y: 23 }, { x: 56, y: 21 }, '通过'), priority: 3 },
+      { ...createDefaultLabel('r2', { x: 22, y: 23 }, { x: 56, y: 25 }, '退回'), priority: 2 },
+      { ...createDefaultLabel('r3', { x: 56, y: 21 }, { x: 76, y: 11 }, '审批通过 · 已归档'), priority: 1 },
+      { ...createDefaultLabel('r4', { x: 56, y: 25 }, { x: 76, y: 45 }, '待通知'), priority: 2 },
+    ],
+    labelFont: 'sans',
   };
 }
 
@@ -215,6 +286,13 @@ export function parseDoc(raw: unknown): ProjectDoc | null {
     relations.push({ id: rel.id, sourcePortId: rel.sourcePortId, targetPortId: rel.targetPortId });
     relIds.add(rel.id);
   }
+
+  // 标签模型：旧工程可缺省（自动补默认标签，空文字 = 无标签）；
+  // 悬空/重复标签条目一律拒绝，参数必须合法
+  const labels = parseLabels(r.labels, relations, portIds, ports, nodes);
+  if (labels === null) return null;
+  const labelFont = parseLabelFont(r.labelFont);
+
   return {
     name: typeof r.name === 'string' && r.name.trim() ? r.name : '未命名工程',
     width: W,
@@ -223,7 +301,87 @@ export function parseDoc(raw: unknown): ProjectDoc | null {
     nodes,
     ports,
     relations,
+    labels,
+    labelFont,
   };
+}
+
+const FONT_FAMILIES: ReadonlyArray<ProjectDoc['labelFont']> = ['sans', 'serif', 'mono'];
+
+function parseLabelFont(raw: unknown): ProjectDoc['labelFont'] {
+  return typeof raw === 'string' && (FONT_FAMILIES as readonly string[]).includes(raw)
+    ? (raw as ProjectDoc['labelFont'])
+    : 'sans';
+}
+
+function parseLabels(
+  raw: unknown,
+  relations: readonly ProjectDoc['relations'][number][],
+  portIds: ReadonlySet<string>,
+  ports: readonly FlowPort[],
+  nodes: readonly FlowNode[],
+): RelationLabel[] | null {
+  const relById = new Map(relations.map((r) => [r.id, r]));
+  const portById = new Map(ports.map((p) => [p.id, p]));
+  const nodeById = new Map(nodes.map((n) => [n.id, n]));
+  const seen = new Set<string>();
+  const out: RelationLabel[] = [];
+  const items = Array.isArray(raw) ? (raw as unknown[]) : [];
+  for (const item of items) {
+    const l = item as Record<string, unknown>;
+    if (typeof l.relationId !== 'string' || !relById.has(l.relationId)) return null;
+    if (seen.has(l.relationId)) return null;
+    seen.add(l.relationId);
+    const rel = relById.get(l.relationId)!;
+    const source = portById.get(rel.sourcePortId);
+    const target = portById.get(rel.targetPortId);
+    if (!source || !target || !nodeById.has(source.nodeId) || !nodeById.has(target.nodeId)) return null;
+    if (typeof l.text !== 'string') return null;
+    const fontSize = numOr(l.fontSize, NaN);
+    const padding = numOr(l.padding, NaN);
+    const gap = numOr(l.gap, NaN);
+    const priority = numOr(l.priority, NaN);
+    if (!Number.isFinite(fontSize) || fontSize <= 0 || fontSize > 64) return null;
+    if (!Number.isFinite(padding) || padding < 0 || padding > 64) return null;
+    if (!Number.isFinite(gap) || gap < 0 || gap > 64) return null;
+    if (!Number.isInteger(priority) || priority < 1 || priority > 10000) return null;
+    const ax = numOr((l.anchor as Record<string, unknown> | undefined)?.x, NaN);
+    const ay = numOr((l.anchor as Record<string, unknown> | undefined)?.y, NaN);
+    if (!Number.isFinite(ax) || !Number.isFinite(ay)) return null;
+    const anchor = {
+      x: Math.max(-1e6, Math.min(1e6, Math.round(ax))),
+      y: Math.max(-1e6, Math.min(1e6, Math.round(ay))),
+    };
+    let lock: RelationLabel['lock'] = null;
+    if (l.lock !== null && l.lock !== undefined) {
+      const lk = l.lock as Record<string, unknown>;
+      const segIndex = numOr(lk.segIndex, NaN);
+      const side = numOr(lk.side, NaN);
+      if (!Number.isInteger(segIndex) || segIndex < 0) return null;
+      if (side !== 0 && side !== 1) return null;
+      if (typeof lk.pathSig !== 'string') return null;
+      lock = { segIndex, side, pathSig: lk.pathSig };
+    }
+    out.push({
+      relationId: l.relationId,
+      text: l.text,
+      fontSize,
+      padding,
+      gap,
+      priority,
+      anchor,
+      lock,
+    });
+  }
+  // 未出现在标签数组中的关系自动获得默认标签（空文字）
+  for (const rel of relations) {
+    if (seen.has(rel.id)) continue;
+    const source = portById.get(rel.sourcePortId)!;
+    const target = portById.get(rel.targetPortId)!;
+    out.push(createDefaultLabel(rel.id, { x: source.x, y: source.y }, { x: target.x, y: target.y }));
+  }
+  void portIds;
+  return out;
 }
 
 function numOr(v: unknown, fallback: number): number {

@@ -92,6 +92,16 @@ export default function LeftPanel({ store }: { store: ProjectStore }) {
         <button
           className="btn block"
           onClick={() => {
+            if (window.confirm('载入“标签排版演示”工程将替换当前工程（可先保存），继续？')) {
+              store.loadLabelScenario();
+            }
+          }}
+        >
+          载入标签排版演示（分叉竞争/长中文/共享路径/相交关系）
+        </button>
+        <button
+          className="btn block"
+          onClick={() => {
             if (window.confirm('载入“双框三挡板”示例将替换当前工程（可先导出/保存），继续？')) {
               store.loadSeed();
             }

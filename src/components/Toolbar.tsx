@@ -1,10 +1,18 @@
 import { ProjectStore } from '../state/store';
 import { useStore } from '../state/useStore';
 
-export default function Toolbar({ store }: { store: ProjectStore }) {
+export default function Toolbar({
+  store,
+  cancelLabelSearch,
+}: {
+  store: ProjectStore;
+  /** 取消当前在途标签搜索（使本轮结果作废并保留未解决状态） */
+  cancelLabelSearch?: () => void;
+}) {
   useStore(store);
   const canUndo = store.past.length > 0;
   const canRedo = store.future.length > 0;
+  const labelSummary = store.labelSummary();
 
   return (
     <header className="toolbar">
@@ -33,6 +41,11 @@ export default function Toolbar({ store }: { store: ProjectStore }) {
         <button className="btn accent" onClick={() => store.exportSvg()} title="仅导出当前版本全部已确认路径与箭头的 SVG">
           ⬇ 导出 SVG
         </button>
+        {labelSummary.stale && cancelLabelSearch && (
+          <button className="btn ghost" onClick={cancelLabelSearch} title="取消正在进行的标签排版搜索（本轮结果作废）">
+            ✕ 取消标签搜索
+          </button>
+        )}
       </div>
 
       <div className="toolbar-spacer" />

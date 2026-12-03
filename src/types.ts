@@ -72,7 +72,58 @@ export interface FlowRelation {
   targetPortId: string;
 }
 
-/** 工程文档（IndexedDB 中持久化的唯一内容；不持久化任何求解路径） */
+/** 标签字体族（实际测量时映射到浏览器的具体字体栈） */
+export type LabelFontFamily = 'sans' | 'serif' | 'mono';
+
+export const LABEL_FONT_STACKS: Record<LabelFontFamily, string> = {
+  sans: "ui-sans-serif, system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif",
+  serif: "ui-serif, Georgia, 'Songti SC', 'SimSun', serif",
+  mono: "ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace",
+};
+
+export const LABEL_FONT_LABELS: Record<LabelFontFamily, string> = {
+  sans: '无衬线（默认）',
+  serif: '衬线',
+  mono: '等宽',
+};
+
+/**
+ * 关系标签模型（题目“每条关系可有一条文字”）。
+ *
+ * 标签矩形由实际字体测量后向上取整并加四边留白得到；矩形中心限定在
+ * 基础已确认路径的某个非零直段中点的两侧（水平段上/下、竖直段左/右），
+ * 文字始终水平。priority 为正整数；anchor 为用户给的参考锚点。
+ */
+export interface RelationLabel {
+  relationId: string;
+  /** 完整文字（可为空：空文字表示该关系不显示标签） */
+  text: string;
+  /** 字号（模型单位，正数） */
+  fontSize: number;
+  /** 四边留白（模型单位，非负；矩形宽高向上取整后再加两侧留白） */
+  padding: number;
+  /** 标签矩形与所属线段的间隙（模型单位，非负） */
+  gap: number;
+  /** 正整数优先级 */
+  priority: number;
+  /** 用户给的参考锚点（评分 = priority × 候选中心到锚点的曼哈顿距离） */
+  anchor: Pt;
+  /** 用户锁定的离散候选；null 表示自动求解 */
+  lock: LabelLock | null;
+}
+
+/**
+ * 锁定的离散候选身份：段序号 + 侧（0 = 上/左，1 = 下/右）。
+ * pathSig 记录锁定时该关系已确认路径的指纹，路径变化后锁自动失效，
+ * 不会把旧候选编号套到新线上。
+ */
+export interface LabelLock {
+  segIndex: number;
+  side: 0 | 1;
+  pathSig: string;
+}
+
+/** 工程文档（IndexedDB 中持久化的唯一内容；不持久化任何求解路径/标签布局） */
 export interface ProjectDoc {
   name: string;
   width: number;
@@ -82,6 +133,10 @@ export interface ProjectDoc {
   nodes: FlowNode[];
   ports: FlowPort[];
   relations: FlowRelation[];
+  /** 关系标签模型；布局结果绝不持久化，重读时从确认路径重新生成候选 */
+  labels: RelationLabel[];
+  /** 标签全局字体族（换字体后必须重新测量并重新核验候选） */
+  labelFont: LabelFontFamily;
 }
 
 export type SelectionKind = 'node' | 'port' | 'relation';
@@ -106,4 +161,33 @@ export const DEFAULT_DOC: ProjectDoc = {
   nodes: [],
   ports: [],
   relations: [],
+  labels: [],
+  labelFont: 'sans',
 };
+
+/** 标签参数默认值（新建关系/迁移旧工程时使用） */
+export const DEFAULT_LABEL_SETTINGS = {
+  fontSize: 1.8,
+  padding: 0.5,
+  gap: 0.6,
+  priority: 1,
+} as const;
+
+/** 新关系的默认参考锚点：取关系两端端口的中点 */
+export function defaultLabelAnchor(source: Pt, target: Pt): Pt {
+  return { x: Math.round((source.x + target.x) / 2), y: Math.round((source.y + target.y) / 2) };
+}
+
+/** 为一条关系构造默认标签模型 */
+export function createDefaultLabel(relationId: string, source: Pt, target: Pt, text = ''): RelationLabel {
+  return {
+    relationId,
+    text,
+    fontSize: DEFAULT_LABEL_SETTINGS.fontSize,
+    padding: DEFAULT_LABEL_SETTINGS.padding,
+    gap: DEFAULT_LABEL_SETTINGS.gap,
+    priority: DEFAULT_LABEL_SETTINGS.priority,
+    anchor: defaultLabelAnchor(source, target),
+    lock: null,
+  };
+}
